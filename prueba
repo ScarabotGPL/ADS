@@ -2973,7 +2973,8 @@
 
             const eventId = deletedEventId || specificEventId;
             if (eventId == null) throw new Error("No se indicó el identificador del evento que se desea guardar.");
-            const localEvent = deletedEventId ? null : allAgendaEvents.find(ev => String(ev.id) === String(specificEventId));
+            const foundLocalEvent = deletedEventId ? null : allAgendaEvents.find(ev => String(ev.id) === String(specificEventId));
+            const localEvent = foundLocalEvent ? JSON.parse(JSON.stringify(foundLocalEvent)) : null;
             if (!deletedEventId && !localEvent) throw new Error("No se encontró el evento actualizado; se canceló el guardado.");
 
             const baseSnapshot = window._agendaConfirmedSnapshot || {};
@@ -2993,7 +2994,7 @@
                             .from('proyectos')
                             .insert({
                                 id: 'rac_2026_agenda_territorial',
-                                data: { eventos: initialEvents },
+                                data: { eventos: initialEvents, _agenda_revision: (crypto.randomUUID ? crypto.randomUUID() : (Date.now() + '_' + Math.random().toString(36).slice(2))) },
                                 updated_at: new Date().toISOString()
                             })
                             .select('data, updated_at')
@@ -3028,11 +3029,16 @@
                         return dateCmp !== 0 ? dateCmp : (b.hora || '').localeCompare(a.hora || '');
                     });
                     const nextVersion = new Date().toISOString();
+                    const nextRevision = (crypto.randomUUID ? crypto.randomUUID() : (Date.now() + '_' + Math.random().toString(36).slice(2)));
                     let updateQuery = supabaseClient.from('proyectos').update({
-                        data: { ...(cloudRow.data || {}), eventos: mergedEvents },
+                        data: { ...(cloudRow.data || {}), eventos: mergedEvents, _agenda_revision: nextRevision },
                         updated_at: nextVersion
                     }).eq('id', 'rac_2026_agenda_territorial');
 
+                    // El token aleatorio evita colisiones si dos escrituras caen en el mismo milisegundo.
+                    updateQuery = cloudRow.data?._agenda_revision == null
+                        ? updateQuery.is('data->>_agenda_revision', null)
+                        : updateQuery.eq('data->>_agenda_revision', cloudRow.data._agenda_revision);
                     updateQuery = cloudRow.updated_at == null
                         ? updateQuery.is('updated_at', null)
                         : updateQuery.eq('updated_at', cloudRow.updated_at);
@@ -3926,23 +3932,23 @@
             if (!ev || !Array.isArray(ev.evidencias)) return;
 
             const itemToDelete = ev.evidencias.find(item => String(item.id) === String(evidenciaId));
-            if (itemToDelete && itemToDelete.url && itemToDelete.url.includes('/archivos_maestros/')) {
-                try {
-                    const match = itemToDelete.url.match(/archivos_maestros\/(.+?)(\?|$)/);
-                    if (match && match[1]) {
-                        await supabaseClient.storage.from('archivos_maestros').remove([decodeURIComponent(match[1])]);
-                    }
-                } catch(delErr) {
-                    console.warn("No se pudo eliminar archivo físico de storage:", delErr);
-                }
-            }
-
             ev.evidencias = ev.evidencias.filter(item => String(item.id) !== String(evidenciaId));
             try {
                 await saveAgendaToSupabase(evId, null, evidenciaId);
             } catch (saveErr) {
                 alert("No se confirmó la eliminación del archivo en la agenda. Se restauró la versión confirmada.\n\n" + (saveErr.message || saveErr));
                 return;
+            }
+            if (itemToDelete && itemToDelete.url && itemToDelete.url.includes('/archivos_maestros/')) {
+                try {
+                    const match = itemToDelete.url.match(/archivos_maestros\/(.+?)(\?|$)/);
+                    if (match && match[1]) {
+                        const { error: storageError } = await supabaseClient.storage.from('archivos_maestros').remove([decodeURIComponent(match[1])]);
+                        if (storageError) console.warn("El registro se quitó de la agenda, pero no se pudo borrar el archivo físico:", storageError);
+                    }
+                } catch(delErr) {
+                    console.warn("El registro se quitó de la agenda, pero no se pudo borrar el archivo físico:", delErr);
+                }
             }
             expandedAgendaEventos.add(evId);
             renderTableAgenda();
