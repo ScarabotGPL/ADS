@@ -3492,6 +3492,7 @@ Si algún dato no es visible, déjalo como cadena vacía "".`;
         }
 
         async function loadGestionesFromSupabase() {
+            let recuperarCambiosPendientes = false;
             try {
                 const cached = localStorage.getItem('rac_gestiones_cache');
                 let cacheGestionesPendientes = null;
@@ -3530,6 +3531,7 @@ Si algún dato no es visible, déjalo como cadena vacía "".`;
                         // Recuperar cambios locales pendientes tras recargar el navegador.
                         if (cacheGestionesPendientes && cacheBaseSnapshot) {
                             allGestiones = fusionarCambiosLocales(cacheBaseSnapshot, cacheGestionesPendientes, remotoActual);
+                            recuperarCambiosPendientes = stableGestionJSON(allGestiones) !== stableGestionJSON(remotoActual);
                         } else {
                             allGestiones = remotoActual;
                         }
@@ -3550,6 +3552,10 @@ Si algún dato no es visible, déjalo como cadena vacía "".`;
                 applyFilters();
                 actualizarBotonEstadoDemos();
                 iniciarRealtimeGestiones();
+                if (recuperarCambiosPendientes) {
+                    console.info('Se recuperaron cambios locales pendientes; intentando sincronizarlos.');
+                    await saveGestionesToSupabase();
+                }
                 return true;
             } catch(e) {
                 console.error('Error cargando gestiones:', e);
@@ -4246,6 +4252,7 @@ Si algún dato no es visible, déjalo como cadena vacía "".`;
                 g.estatus = estatusAnterior;
                 if (fechaAnterior === undefined) delete g.fecha_actualizacion;
                 else g.fecha_actualizacion = fechaAnterior;
+                safeSaveLocalCache(allGestiones);
                 applyFilters();
                 alert('No se pudo confirmar el cambio de estatus en la nube. Se restauró el valor anterior.');
                 return;
