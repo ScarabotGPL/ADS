@@ -2176,15 +2176,17 @@
                         const remote = row?.data?.gestiones;
                         if (!Array.isArray(remote)) return;
                         const localLimpio = stableGestionJSON(allGestiones) === stableGestionJSON(serverGestionesSnapshot);
-                        serverGestionesSnapshot = cloneGestiones(remote);
-                        serverGestionesUpdatedAt = row.updated_at || null;
                         if (localLimpio) {
+                            serverGestionesSnapshot = cloneGestiones(remote);
+                            serverGestionesUpdatedAt = row.updated_at || null;
+                            localStorage.setItem('rac_gestiones_server_snapshot', JSON.stringify(remote));
                             allGestiones = cloneGestiones(remote);
                             safeSaveLocalCache(allGestiones);
                             populateCanalizadoresOptions();
                             applyFilters();
                             actualizarBotonEstadoDemos();
                         } else {
+                            // Conservar la base de comparación original hasta fusionar los cambios locales.
                             mostrarAvisoGuardado('Hay cambios de otro usuario. Tus cambios locales se conservaron; sincroniza para fusionarlos.', 'error');
                         }
                     })
@@ -3484,10 +3486,20 @@ Si algún dato no es visible, déjalo como cadena vacía "".`;
         async function loadGestionesFromSupabase() {
             try {
                 const cached = localStorage.getItem('rac_gestiones_cache');
+                let cacheGestionesPendientes = null;
+                let cacheBaseSnapshot = null;
                 if (cached !== null) {
                     try {
                         const parsed = JSON.parse(cached);
-                        if (Array.isArray(parsed)) allGestiones = parsed;
+                        if (Array.isArray(parsed)) {
+                            allGestiones = parsed;
+                            cacheGestionesPendientes = cloneGestiones(parsed);
+                        }
+                        const rawBase = localStorage.getItem('rac_gestiones_server_snapshot');
+                        if (rawBase) {
+                            const parsedBase = JSON.parse(rawBase);
+                            if (Array.isArray(parsedBase)) cacheBaseSnapshot = parsedBase;
+                        }
                     } catch (cacheError) {
                         console.warn('La caché local de gestiones no se pudo interpretar:', cacheError);
                     }
@@ -3504,9 +3516,16 @@ Si algún dato no es visible, déjalo como cadena vacía "".`;
 
                     if (error) throw error;
                     if (data && data.data && Array.isArray(data.data.gestiones)) {
-                        allGestiones = cloneGestiones(data.data.gestiones);
-                        serverGestionesSnapshot = cloneGestiones(data.data.gestiones);
+                        const remotoActual = cloneGestiones(data.data.gestiones);
+                        serverGestionesSnapshot = cloneGestiones(remotoActual);
                         serverGestionesUpdatedAt = data.updated_at || null;
+                        // Recuperar cambios locales pendientes tras recargar el navegador.
+                        if (cacheGestionesPendientes && cacheBaseSnapshot) {
+                            allGestiones = fusionarCambiosLocales(cacheBaseSnapshot, cacheGestionesPendientes, remotoActual);
+                        } else {
+                            allGestiones = remotoActual;
+                        }
+                        localStorage.setItem('rac_gestiones_server_snapshot', JSON.stringify(remotoActual));
                     } else {
                         serverGestionesSnapshot = [];
                         serverGestionesUpdatedAt = null;
@@ -3665,6 +3684,7 @@ Si algún dato no es visible, déjalo como cadena vacía "".`;
                         allGestiones = cloneGestiones(fusion);
                         serverGestionesSnapshot = cloneGestiones(fusion);
                         serverGestionesUpdatedAt = writeResult.data.updated_at || nuevaFecha;
+                        localStorage.setItem('rac_gestiones_server_snapshot', JSON.stringify(fusion));
                         safeSaveLocalCache(allGestiones);
                         return true;
                     }
