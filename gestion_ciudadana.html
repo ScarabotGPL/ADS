@@ -2070,6 +2070,134 @@
         let filteredGestiones = [];
         let lastCreatedId = null;
 
+        // Estado de sincronización. Todo permanece dentro de este HTML y en la fila actual.
+        let serverGestionesSnapshot = [];
+        let serverGestionesUpdatedAt = null;
+        let gestionesSaveQueue = Promise.resolve();
+        let gestionesRealtimeChannel = null;
+        let gestionesSyncInProgress = false;
+
+        function cloneGestiones(value) {
+            return JSON.parse(JSON.stringify(Array.isArray(value) ? value : []));
+        }
+
+        function stableGestionJSON(value) {
+            if (Array.isArray(value)) return '[' + value.map(stableGestionJSON).join(',') + ']';
+            if (value && typeof value === 'object') {
+                return '{' + Object.keys(value).sort().map(k => JSON.stringify(k) + ':' + stableGestionJSON(value[k])).join(',') + '}';
+            }
+            return JSON.stringify(value);
+        }
+
+        function fusionarEvidenciasPorCambios(base = [], local = [], remoto = []) {
+            const b = new Map((Array.isArray(base) ? base : []).filter(x => x && x.id != null).map(x => [String(x.id), x]));
+            const l = new Map((Array.isArray(local) ? local : []).filter(x => x && x.id != null).map(x => [String(x.id), x]));
+            const r = new Map((Array.isArray(remoto) ? remoto : []).filter(x => x && x.id != null).map(x => [String(x.id), x]));
+            const resultado = new Map(r);
+
+            // Aplicar altas, ediciones y bajas realizadas sobre la versión base.
+            for (const [id, evLocal] of l) {
+                const evBase = b.get(id);
+                if (!evBase || stableGestionJSON(evBase) !== stableGestionJSON(evLocal)) {
+                    resultado.set(id, { ...(r.get(id) || {}), ...evLocal });
+                }
+            }
+            for (const id of b.keys()) if (!l.has(id)) resultado.delete(id);
+
+            // Conservar evidencias remotas agregadas por otros usuarios.
+            for (const [id, evRemota] of r) {
+                if (!b.has(id) && !l.has(id)) resultado.set(id, evRemota);
+            }
+            return [...resultado.values()];
+        }
+
+        function fusionarCambiosLocales(base = [], local = [], remoto = []) {
+            const b = new Map((Array.isArray(base) ? base : []).filter(g => g && g.id != null).map(g => [String(g.id), g]));
+            const l = new Map((Array.isArray(local) ? local : []).filter(g => g && g.id != null).map(g => [String(g.id), g]));
+            const r = new Map((Array.isArray(remoto) ? remoto : []).filter(g => g && g.id != null).map(g => [String(g.id), g]));
+
+            for (const [id, gestionLocal] of l) {
+                const gestionBase = b.get(id);
+                const gestionRemota = r.get(id);
+                if (!gestionBase) {
+                    if (!gestionRemota) r.set(id, gestionLocal);
+                    else if (stableGestionJSON(gestionRemota) !== stableGestionJSON(gestionLocal)) {
+                        // Ante colisión de ID, no pisar el registro existente.
+                        console.warn('Conflicto de ID al fusionar gestión:', id);
+                    }
+                    continue;
+                }
+                if (stableGestionJSON(gestionBase) === stableGestionJSON(gestionLocal)) continue;
+                const fusionada = { ...(gestionRemota || gestionBase) };
+                const claves = new Set([...Object.keys(gestionBase), ...Object.keys(gestionLocal)]);
+                for (const key of claves) {
+                    if (key === 'evidencias') continue;
+                    const baseValue = stableGestionJSON(gestionBase[key]);
+                    const localValue = stableGestionJSON(gestionLocal[key]);
+                    if (baseValue !== localValue) {
+                        if (Object.prototype.hasOwnProperty.call(gestionLocal, key)) fusionada[key] = gestionLocal[key];
+                        else delete fusionada[key];
+                    }
+                }
+                fusionada.evidencias = fusionarEvidenciasPorCambios(
+                    gestionBase.evidencias, gestionLocal.evidencias, gestionRemota?.evidencias
+                );
+                r.set(id, fusionada);
+            }
+
+            // Una baja explícita local se conserva, sin eliminar altas remotas posteriores.
+            for (const id of b.keys()) if (!l.has(id)) r.delete(id);
+            return [...r.values()];
+        }
+
+        function mostrarAvisoGuardado(mensaje, tipo = 'error') {
+            console.warn(mensaje);
+            if (typeof window !== 'undefined' && document.body) {
+                const color = tipo === 'ok' ? '#15803d' : '#b91c1c';
+                const aviso = document.createElement('div');
+                aviso.textContent = mensaje;
+                aviso.style.cssText = 'position:fixed;z-index:2147483646;bottom:18px;left:50%;transform:translateX(-50%);max-width:min(92vw,620px);padding:12px 16px;border-radius:10px;background:' + color + ';color:#fff;font:600 12px Inter,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,.2);text-align:center;';
+                document.body.appendChild(aviso);
+                setTimeout(() => aviso.remove(), 5500);
+            }
+        }
+
+        function iniciarRealtimeGestiones() {
+            if (!supabaseClient || gestionesRealtimeChannel) return;
+            try {
+                gestionesRealtimeChannel = supabaseClient
+                    .channel('rac-gestiones-ciudadanas-sync')
+                    .on('postgres_changes', {
+                        event: '*', schema: 'public', table: 'proyectos',
+                        filter: 'id=eq.rac_2026_gestiones_ciudadanas'
+                    }, payload => {
+                        if (gestionesSyncInProgress) return;
+                        const row = payload?.new;
+                        const remote = row?.data?.gestiones;
+                        if (!Array.isArray(remote)) return;
+                        const localLimpio = stableGestionJSON(allGestiones) === stableGestionJSON(serverGestionesSnapshot);
+                        serverGestionesSnapshot = cloneGestiones(remote);
+                        serverGestionesUpdatedAt = row.updated_at || null;
+                        if (localLimpio) {
+                            allGestiones = cloneGestiones(remote);
+                            safeSaveLocalCache(allGestiones);
+                            populateCanalizadoresOptions();
+                            applyFilters();
+                            actualizarBotonEstadoDemos();
+                        } else {
+                            mostrarAvisoGuardado('Hay cambios de otro usuario. Tus cambios locales se conservaron; sincroniza para fusionarlos.', 'error');
+                        }
+                    })
+                    .subscribe(status => {
+                        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+                            console.warn('Realtime de gestiones no disponible:', status);
+                        }
+                    });
+            } catch (err) {
+                console.warn('No fue posible iniciar Realtime:', err);
+            }
+        }
+
         // Inicialización
         window.addEventListener('DOMContentLoaded', async () => {
             const profileRaw = localStorage.getItem('rac_user_profile');
@@ -2364,12 +2492,19 @@
                     fecha: new Date().toISOString()
                 });
 
-                await saveGestionesToSupabase();
+                const guardado = await saveGestionesToSupabase();
+                if (!guardado) {
+                    alert('La foto se procesó y permanece localmente, pero no se confirmó en la nube. No cierres esta pestaña; sincroniza antes de salir.');
+                    return;
+                }
                 verDetalleModal(id);
                 applyFilters();
-                alert("✅ ¡Foto de evidencia adjuntada y guardada con éxito!");
+                alert("✅ ¡Foto de evidencia adjuntada y confirmada en la nube!");
             } catch(err) {
                 console.error("Error al adjuntar foto en modal:", err);
+                alert('No se pudo procesar o guardar la evidencia: ' + (err.message || 'error desconocido'));
+            } finally {
+                if (event?.target) event.target.value = '';
             }
         }
 
@@ -3351,23 +3486,33 @@ Si algún dato no es visible, déjalo como cadena vacía "".`;
                 const cached = localStorage.getItem('rac_gestiones_cache');
                 if (cached !== null) {
                     try {
-                        allGestiones = JSON.parse(cached);
-                    } catch(e) {}
-                }
-
-                if (supabaseClient) {
-                    const { data, error } = await supabaseClient
-                        .from('proyectos')
-                        .select('*')
-                        .eq('id', 'rac_2026_gestiones_ciudadanas')
-                        .single();
-
-                    if (!error && data && data.data && Array.isArray(data.data.gestiones)) {
-                        allGestiones = data.data.gestiones;
+                        const parsed = JSON.parse(cached);
+                        if (Array.isArray(parsed)) allGestiones = parsed;
+                    } catch (cacheError) {
+                        console.warn('La caché local de gestiones no se pudo interpretar:', cacheError);
                     }
                 }
 
-                // Cargar registros demo por primera vez únicamente si el usuario nunca ha limpiado la base
+                if (!supabaseClient) {
+                    mostrarAvisoGuardado('Sin conexión con Supabase. Se muestran los datos de caché; no se podrán confirmar guardados.', 'error');
+                } else {
+                    const { data, error } = await supabaseClient
+                        .from('proyectos')
+                        .select('id,data,updated_at')
+                        .eq('id', 'rac_2026_gestiones_ciudadanas')
+                        .maybeSingle();
+
+                    if (error) throw error;
+                    if (data && data.data && Array.isArray(data.data.gestiones)) {
+                        allGestiones = cloneGestiones(data.data.gestiones);
+                        serverGestionesSnapshot = cloneGestiones(data.data.gestiones);
+                        serverGestionesUpdatedAt = data.updated_at || null;
+                    } else {
+                        serverGestionesSnapshot = [];
+                        serverGestionesUpdatedAt = null;
+                    }
+                }
+
                 const yaFueLimpiado = localStorage.getItem('rac_gestiones_cleared') === 'true';
                 if (!yaFueLimpiado && (!allGestiones || allGestiones.length === 0)) {
                     allGestiones = getDemonstrationGestiones();
@@ -3377,8 +3522,11 @@ Si algún dato no es visible, déjalo como cadena vacía "".`;
                 populateCanalizadoresOptions();
                 applyFilters();
                 actualizarBotonEstadoDemos();
+                iniciarRealtimeGestiones();
+                return true;
             } catch(e) {
-                console.error("Error cargando gestiones:", e);
+                console.error('Error cargando gestiones:', e);
+                mostrarAvisoGuardado('No se pudo actualizar desde Supabase. Se conserva la última caché local.', 'error');
                 const yaFueLimpiado = localStorage.getItem('rac_gestiones_cleared') === 'true';
                 if (!yaFueLimpiado && (!allGestiones || allGestiones.length === 0)) {
                     allGestiones = getDemonstrationGestiones();
@@ -3386,6 +3534,7 @@ Si algún dato no es visible, déjalo como cadena vacía "".`;
                 populateCanalizadoresOptions();
                 applyFilters();
                 actualizarBotonEstadoDemos();
+                return false;
             }
         }
 
@@ -3402,11 +3551,14 @@ Si algún dato no es visible, déjalo como cadena vacía "".`;
             localStorage.setItem('rac_gestiones_cleared', 'true');
             safeSaveLocalCache(allGestiones);
 
-            await saveGestionesToSupabase();
+            const guardado = await saveGestionesToSupabase();
             applyFilters();
             actualizarBotonEstadoDemos();
-
-            alert(`✅ Base de datos limpiada con éxito. Total actual: ${allGestiones.length} solicitudes.`);
+            if (!guardado) {
+                alert('Los cambios de limpieza no fueron confirmados en la nube. La caché local conserva la operación pendiente.');
+                return;
+            }
+            alert(`✅ Base de datos limpiada y confirmada. Total actual: ${allGestiones.length} solicitudes.`);
         }
 
         async function restaurarDatosDemo() {
@@ -3422,10 +3574,14 @@ Si algún dato no es visible, déjalo como cadena vacía "".`;
             });
             localStorage.removeItem('rac_gestiones_cleared');
             safeSaveLocalCache(allGestiones);
-            await saveGestionesToSupabase();
+            const guardado = await saveGestionesToSupabase();
             applyFilters();
             actualizarBotonEstadoDemos();
-            alert(`✅ Registros de prueba cargados (${allGestiones.length} solicitudes en total).`);
+            if (!guardado) {
+                alert('Los registros demo quedaron en caché local, pero no se confirmaron en la nube.');
+                return;
+            }
+            alert(`✅ Registros de prueba cargados y confirmados (${allGestiones.length} solicitudes en total).`);
         }
 
         function actualizarBotonEstadoDemos() {
@@ -3453,17 +3609,80 @@ Si algún dato no es visible, déjalo como cadena vacía "".`;
         }
 
         async function saveGestionesToSupabase() {
-            safeSaveLocalCache(allGestiones);
-            if (!supabaseClient) return;
-            try {
-                await supabaseClient.from('proyectos').upsert({
-                    id: 'rac_2026_gestiones_ciudadanas',
-                    data: { gestiones: allGestiones },
-                    updated_at: new Date().toISOString()
-                });
-            } catch(e) {
-                console.error("Error guardando en Supabase:", e);
-            }
+            // Mantener el orden de las operaciones de este navegador.
+            const operacion = async () => {
+                const cambiosLocales = cloneGestiones(allGestiones);
+                safeSaveLocalCache(cambiosLocales);
+
+                if (!supabaseClient) {
+                    mostrarAvisoGuardado('No se guardó en la nube: Supabase no está disponible. Los cambios permanecen en esta sesión/caché.', 'error');
+                    return false;
+                }
+
+                gestionesSyncInProgress = true;
+                try {
+                    for (let intento = 1; intento <= 4; intento++) {
+                        const { data: actual, error: readError } = await supabaseClient
+                            .from('proyectos')
+                            .select('id,data,updated_at')
+                            .eq('id', 'rac_2026_gestiones_ciudadanas')
+                            .maybeSingle();
+                        if (readError) throw readError;
+
+                        const remoto = Array.isArray(actual?.data?.gestiones) ? actual.data.gestiones : [];
+                        const base = cloneGestiones(serverGestionesSnapshot);
+                        const fusion = fusionarCambiosLocales(base, cambiosLocales, remoto);
+                        const nuevaFecha = new Date().toISOString();
+                        const payload = {
+                            id: 'rac_2026_gestiones_ciudadanas',
+                            data: { ...(actual?.data || {}), gestiones: fusion },
+                            updated_at: nuevaFecha
+                        };
+
+                        let writeResult;
+                        if (actual) {
+                            let query = supabaseClient.from('proyectos').update({
+                                data: payload.data, updated_at: nuevaFecha
+                            }).eq('id', 'rac_2026_gestiones_ciudadanas');
+                            query = actual.updated_at == null
+                                ? query.is('updated_at', null)
+                                : query.eq('updated_at', actual.updated_at);
+                            writeResult = await query.select('id,data,updated_at').maybeSingle();
+                        } else {
+                            writeResult = await supabaseClient.from('proyectos')
+                                .insert(payload).select('id,data,updated_at').maybeSingle();
+                            if (writeResult.error && writeResult.error.code === '23505') {
+                                continue;
+                            }
+                        }
+
+                        if (writeResult.error) throw writeResult.error;
+                        if (!writeResult.data) {
+                            // La fila cambió entre lectura y escritura: releer y fusionar, nunca pisar a ciegas.
+                            continue;
+                        }
+
+                        allGestiones = cloneGestiones(fusion);
+                        serverGestionesSnapshot = cloneGestiones(fusion);
+                        serverGestionesUpdatedAt = writeResult.data.updated_at || nuevaFecha;
+                        safeSaveLocalCache(allGestiones);
+                        return true;
+                    }
+
+                    mostrarAvisoGuardado('No se pudo guardar porque otros usuarios siguen modificando la base. Tus cambios locales se conservaron; vuelve a sincronizar e inténtalo otra vez.', 'error');
+                    return false;
+                } catch(e) {
+                    console.error('Error guardando gestiones en Supabase:', e);
+                    mostrarAvisoGuardado('Error al guardar en Supabase: ' + (e.message || 'error desconocido') + '. Tus cambios locales se conservaron, pero no están confirmados en la nube.', 'error');
+                    return false;
+                } finally {
+                    gestionesSyncInProgress = false;
+                }
+            };
+
+            const tarea = gestionesSaveQueue.then(operacion, operacion);
+            gestionesSaveQueue = tarea.then(() => undefined, () => undefined);
+            return tarea;
         }
 
         // Verificador de Duplicados en Vivo
@@ -3573,9 +3792,14 @@ Si algún dato no es visible, déjalo como cadena vacía "".`;
                 allGestiones.unshift(nuevaGestion);
             }
 
-            await saveGestionesToSupabase();
+            const guardado = await saveGestionesToSupabase();
+            if (!guardado) {
+                applyFilters();
+                alert('La gestión quedó conservada localmente, pero NO se confirmó en la nube. No cierres esta pestaña; revisa la conexión y pulsa Sync para reintentar.');
+                return;
+            }
 
-            alert("¡Gestión Ciudadana Registrada con Éxito en la Base Estatal Única!");
+            alert("¡Gestión Ciudadana guardada y confirmada en la Base Estatal Única!");
             resetFormGestion();
             switchTab('tab-lista', document.querySelectorAll('.tab-btn')[0]);
             applyFilters();
@@ -3667,9 +3891,19 @@ Si algún dato no es visible, déjalo como cadena vacía "".`;
 
             if (!confirm(`¿Eliminar la gestión de "${g.nombre}"?`)) return;
 
+            const respaldoAnterior = cloneGestiones(allGestiones);
             allGestiones = allGestiones.filter(item => item.id !== id);
-            await saveGestionesToSupabase();
+            const guardado = await saveGestionesToSupabase();
+            if (!guardado) {
+                // No ocultar que la baja quedó pendiente de sincronización.
+                allGestiones = respaldoAnterior;
+                safeSaveLocalCache(allGestiones);
+                applyFilters();
+                alert('No se pudo confirmar la eliminación en la nube. El registro se restauró en pantalla.');
+                return;
+            }
             applyFilters();
+            mostrarAvisoGuardado('Gestión eliminada y confirmada en la nube.', 'ok');
         }
 
         let forzarMostrarTodas = false;
@@ -3973,13 +4207,22 @@ Si algún dato no es visible, déjalo como cadena vacía "".`;
         }
 
         async function cambiarEstatusGestion(id, nuevoEstatus) {
-            const g = allGestiones.find(item => item.id === id);
-            if (g) {
-                g.estatus = nuevoEstatus;
-                g.fecha_actualizacion = new Date().toISOString();
-                await saveGestionesToSupabase();
+            const g = allGestiones.find(item => String(item.id) === String(id));
+            if (!g) return;
+            const estatusAnterior = g.estatus;
+            const fechaAnterior = g.fecha_actualizacion;
+            g.estatus = nuevoEstatus;
+            g.fecha_actualizacion = new Date().toISOString();
+            const guardado = await saveGestionesToSupabase();
+            if (!guardado) {
+                g.estatus = estatusAnterior;
+                if (fechaAnterior === undefined) delete g.fecha_actualizacion;
+                else g.fecha_actualizacion = fechaAnterior;
                 applyFilters();
+                alert('No se pudo confirmar el cambio de estatus en la nube. Se restauró el valor anterior.');
+                return;
             }
+            applyFilters();
         }
 
         function updateKPIs() {
