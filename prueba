@@ -3007,6 +3007,7 @@
                         window._agendaConfirmedSnapshot = getAgendaEventSnapshot(allAgendaEvents);
                         window._agendaConfirmedUpdatedAt = inserted?.updated_at || null;
                         cacheAgendaEvents(allAgendaEvents);
+                        localStorage.removeItem('rac_agenda_territorial_pending_v1');
                         applyFilters();
                         return true;
                     }
@@ -3050,6 +3051,7 @@
                         window._agendaConfirmedSnapshot = getAgendaEventSnapshot(allAgendaEvents);
                         window._agendaConfirmedUpdatedAt = savedRows[0].updated_at || nextVersion;
                         cacheAgendaEvents(allAgendaEvents);
+                        localStorage.removeItem('rac_agenda_territorial_pending_v1');
                         applyFilters();
                         return true;
                     }
