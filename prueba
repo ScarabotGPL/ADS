@@ -3020,6 +3020,9 @@
                         const id = String(specificEventId);
                         const cloudEvent = eventMap.get(id);
                         const baseEvent = baseSnapshot[id] || null;
+                        if (baseEvent && !cloudEvent) {
+                            throw new Error("Esta actividad fue eliminada por otro usuario desde tu última sincronización. Se canceló el guardado para evitar recuperarla o sobrescribir la eliminación.");
+                        }
                         eventMap.set(id, mergeAgendaEventForSave(
                             cloudEvent, localEvent, baseEvent, deletedEvidenciaId, deletedAssistantId
                         ));
