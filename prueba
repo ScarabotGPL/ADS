@@ -2807,18 +2807,66 @@
             try {
                 const lightEvents = (events || []).map(ev => {
                     if (!ev.evidencias || !Array.isArray(ev.evidencias)) return ev;
-                    return {
-                        ...ev,
-                        evidencias: ev.evidencias.map(item => ({
-                            id: item.id, name: item.name, tipo: item.tipo,
-                            fecha: item.fecha, url: item.url || ''
-                        }))
-                    };
+                    return { ...ev, evidencias: ev.evidencias.map(item => ({
+                        id: item.id, name: item.name, tipo: item.tipo,
+                        fecha: item.fecha, url: item.url || ''
+                    })) };
                 });
                 localStorage.setItem('rac_agenda_territorial_cache_v55', JSON.stringify(lightEvents));
             } catch (err) {
                 console.warn("No se pudo actualizar la caché local de Agenda:", err);
             }
+        }
+
+        function getAgendaEventSnapshot(events) {
+            const snapshot = {};
+            (events || []).forEach(ev => {
+                if (ev && ev.id != null) snapshot[String(ev.id)] = JSON.parse(JSON.stringify(ev));
+            });
+            return snapshot;
+        }
+
+        function mergeAgendaItemsById(cloudItems, baseItems, localItems, deletedId) {
+            const result = new Map();
+            const base = new Map((Array.isArray(baseItems) ? baseItems : []).filter(x => x && x.id != null).map(x => [String(x.id), x]));
+            const local = new Map((Array.isArray(localItems) ? localItems : []).filter(x => x && x.id != null).map(x => [String(x.id), x]));
+            (Array.isArray(cloudItems) ? cloudItems : []).forEach(x => {
+                if (x && x.id != null && String(x.id) !== String(deletedId || '')) result.set(String(x.id), x);
+            });
+
+            // Solo aplicar al estado remoto los cambios de colección hechos desde la última versión confirmada.
+            base.forEach((oldItem, id) => {
+                if (!local.has(id) && id !== String(deletedId || '')) result.delete(id);
+            });
+            local.forEach((item, id) => {
+                const oldItem = base.get(id);
+                if (!oldItem || JSON.stringify(oldItem) !== JSON.stringify(item)) {
+                    if (id !== String(deletedId || '')) result.set(id, item);
+                }
+            });
+            if (deletedId != null) result.delete(String(deletedId));
+            return Array.from(result.values());
+        }
+
+        function mergeAgendaEventForSave(cloudEvent, localEvent, baseEvent, deletedEvidenciaId, deletedAssistantId) {
+            if (!cloudEvent) return JSON.parse(JSON.stringify(localEvent));
+            const merged = { ...cloudEvent };
+            const base = baseEvent || {};
+            Object.keys(localEvent).forEach(key => {
+                if (key === 'evidencias' || key === 'asistentes') return;
+                const localValue = localEvent[key];
+                if (!Object.prototype.hasOwnProperty.call(base, key) ||
+                    JSON.stringify(base[key]) !== JSON.stringify(localValue)) {
+                    merged[key] = localValue;
+                }
+            });
+            merged.evidencias = mergeAgendaItemsById(
+                cloudEvent.evidencias, base.evidencias, localEvent.evidencias, deletedEvidenciaId
+            );
+            merged.asistentes = mergeAgendaItemsById(
+                cloudEvent.asistentes, base.asistentes, localEvent.asistentes, deletedAssistantId
+            );
+            return merged;
         }
 
         async function loadAgendaFromSupabase(skipCache = false) {
@@ -2842,7 +2890,7 @@
                 if (!supabaseClient) return;
                 const { data, error } = await supabaseClient
                     .from('proyectos')
-                    .select('data')
+                    .select('data, updated_at')
                     .eq('id', 'rac_2026_agenda_territorial')
                     .maybeSingle();
 
@@ -2861,8 +2909,9 @@
                             ev.cant_mesas = 0;
                         }
                     });
+                    window._agendaConfirmedSnapshot = getAgendaEventSnapshot(allAgendaEvents);
+                    window._agendaConfirmedUpdatedAt = data.updated_at || null;
                     cacheAgendaEvents(allAgendaEvents);
-                    localStorage.removeItem('rac_agenda_territorial_pending_v1');
                     applyFilters();
                 }
 
@@ -2884,7 +2933,7 @@
             }
         }
 
-        // Realtime entrega el estado confirmado por PostgreSQL; evitamos una consulta completa por cada aviso.
+        // Realtime reutiliza el payload recibido y evita una consulta completa por cada cambio.
         function iniciarSuscripcionRealtime() {
             if (!supabaseClient || window._agendaRealtimeChannel) return;
             try {
@@ -2894,11 +2943,16 @@
                         event: '*', schema: 'public', table: 'proyectos',
                         filter: 'id=eq.rac_2026_agenda_territorial'
                     }, (payload) => {
+                        if (window._agendaSaveInProgress) {
+                            window._agendaRealtimeRefreshPending = true;
+                            return;
+                        }
                         const remoteEvents = payload?.new?.data?.eventos;
                         if (Array.isArray(remoteEvents)) {
                             allAgendaEvents = remoteEvents;
-                            cacheAgendaEvents(allAgendaEvents);
-                            localStorage.removeItem('rac_agenda_territorial_pending_v1');
+                            window._agendaConfirmedSnapshot = getAgendaEventSnapshot(remoteEvents);
+                            window._agendaConfirmedUpdatedAt = payload.new.updated_at || null;
+                            cacheAgendaEvents(remoteEvents);
                             applyFilters();
                         } else {
                             loadAgendaFromSupabase(true);
@@ -2911,48 +2965,98 @@
             }
         }
 
-        // La modificación de un evento se serializa en PostgreSQL mediante RPC + SELECT FOR UPDATE.
-        // Nunca se hace read/merge/upsert desde el navegador: esa secuencia pierde cambios concurrentes.
+        // Control optimista de versión: solo se actualiza si updated_at sigue igual al leído.
+        // Si otro coordinador guardó primero, se vuelve a leer, fusionar y reintentar.
         async function saveAgendaToSupabase(specificEventId = null, deletedEventId = null, deletedEvidenciaId = null, deletedAssistantId = null) {
             if (isReadOnlyUser()) throw new Error("Tu cuenta tiene acceso de Solo Lectura.");
             if (!supabaseClient) throw new Error("No hay conexión con Supabase. El cambio no se confirmó en la nube.");
 
             const eventId = deletedEventId || specificEventId;
-            if (!eventId) throw new Error("No se indicó el identificador del evento que se desea guardar.");
-            const eventToSave = deletedEventId
-                ? null
-                : allAgendaEvents.find(ev => String(ev.id) === String(specificEventId));
+            if (eventId == null) throw new Error("No se indicó el identificador del evento que se desea guardar.");
+            const localEvent = deletedEventId ? null : allAgendaEvents.find(ev => String(ev.id) === String(specificEventId));
+            if (!deletedEventId && !localEvent) throw new Error("No se encontró el evento actualizado; se canceló el guardado.");
 
-            if (!deletedEventId && !eventToSave) {
-                throw new Error("No se encontró el evento actualizado; se canceló el guardado para evitar sobrescribir datos.");
-            }
-
+            const baseSnapshot = window._agendaConfirmedSnapshot || {};
+            window._agendaSaveInProgress = (window._agendaSaveInProgress || 0) + 1;
             try {
-                const { data, error } = await supabaseClient.rpc('rac_agenda_apply_event', {
-                    p_event_id: String(eventId),
-                    p_event: eventToSave || null,
-                    p_delete_event: !!deletedEventId,
-                    p_deleted_evidence_id: deletedEvidenciaId ? String(deletedEvidenciaId) : null,
-                    p_deleted_assistant_id: deletedAssistantId ? String(deletedAssistantId) : null
-                });
-                if (error) throw error;
+                for (let attempt = 1; attempt <= 6; attempt++) {
+                    const { data: cloudRow, error: readError } = await supabaseClient
+                        .from('proyectos')
+                        .select('data, updated_at')
+                        .eq('id', 'rac_2026_agenda_territorial')
+                        .maybeSingle();
+                    if (readError) throw readError;
 
-                const confirmedEvents = Array.isArray(data) ? data : data?.eventos;
-                if (!Array.isArray(confirmedEvents)) {
-                    throw new Error("Supabase no devolvió la agenda confirmada después del guardado.");
+                    if (!cloudRow) {
+                        const initialEvents = deletedEventId ? [] : [localEvent];
+                        const { data: inserted, error: insertError } = await supabaseClient
+                            .from('proyectos')
+                            .insert({
+                                id: 'rac_2026_agenda_territorial',
+                                data: { eventos: initialEvents },
+                                updated_at: new Date().toISOString()
+                            })
+                            .select('data, updated_at')
+                            .maybeSingle();
+                        if (insertError) {
+                            if (attempt < 6) continue;
+                            throw insertError;
+                        }
+                        allAgendaEvents = inserted?.data?.eventos || initialEvents;
+                        window._agendaConfirmedSnapshot = getAgendaEventSnapshot(allAgendaEvents);
+                        window._agendaConfirmedUpdatedAt = inserted?.updated_at || null;
+                        cacheAgendaEvents(allAgendaEvents);
+                        applyFilters();
+                        return true;
+                    }
+
+                    const cloudEvents = Array.isArray(cloudRow.data?.eventos) ? cloudRow.data.eventos : [];
+                    const eventMap = new Map(cloudEvents.filter(ev => ev && ev.id != null).map(ev => [String(ev.id), ev]));
+                    if (deletedEventId) {
+                        eventMap.delete(String(deletedEventId));
+                    } else {
+                        const id = String(specificEventId);
+                        const cloudEvent = eventMap.get(id);
+                        const baseEvent = baseSnapshot[id] || null;
+                        eventMap.set(id, mergeAgendaEventForSave(
+                            cloudEvent, localEvent, baseEvent, deletedEvidenciaId, deletedAssistantId
+                        ));
+                    }
+
+                    const mergedEvents = Array.from(eventMap.values()).sort((a, b) => {
+                        const dateCmp = (b.fecha || '').localeCompare(a.fecha || '');
+                        return dateCmp !== 0 ? dateCmp : (b.hora || '').localeCompare(a.hora || '');
+                    });
+                    const nextVersion = new Date().toISOString();
+                    let updateQuery = supabaseClient.from('proyectos').update({
+                        data: { ...(cloudRow.data || {}), eventos: mergedEvents },
+                        updated_at: nextVersion
+                    }).eq('id', 'rac_2026_agenda_territorial');
+
+                    updateQuery = cloudRow.updated_at == null
+                        ? updateQuery.is('updated_at', null)
+                        : updateQuery.eq('updated_at', cloudRow.updated_at);
+
+                    const { data: savedRows, error: writeError } = await updateQuery.select('data, updated_at');
+                    if (writeError) throw writeError;
+                    if (Array.isArray(savedRows) && savedRows.length === 1) {
+                        allAgendaEvents = savedRows[0].data?.eventos || mergedEvents;
+                        window._agendaConfirmedSnapshot = getAgendaEventSnapshot(allAgendaEvents);
+                        window._agendaConfirmedUpdatedAt = savedRows[0].updated_at || nextVersion;
+                        cacheAgendaEvents(allAgendaEvents);
+                        applyFilters();
+                        return true;
+                    }
+                    // Cero filas significa que la versión cambió entre SELECT y UPDATE: reintentar.
+                    if (attempt < 6) continue;
                 }
-
-                allAgendaEvents = confirmedEvents;
-                cacheAgendaEvents(allAgendaEvents);
-                localStorage.removeItem('rac_agenda_territorial_pending_v1');
-                applyFilters();
-                return true;
+                throw new Error("La agenda cambió varias veces mientras guardabas. No se confirmó el cambio; vuelve a intentarlo.");
             } catch (err) {
-                // Respaldo local para recuperación; el caller recibe el error y NO debe mostrar éxito.
                 try {
                     localStorage.setItem('rac_agenda_territorial_pending_v1', JSON.stringify({
                         savedAt: new Date().toISOString(),
                         eventId: String(eventId),
+                        deletedEvent: !!deletedEventId,
                         events: allAgendaEvents
                     }));
                     cacheAgendaEvents(allAgendaEvents);
@@ -2961,6 +3065,12 @@
                 }
                 console.error("Error guardando en Supabase (sin confirmación de nube):", err);
                 throw err;
+            } finally {
+                window._agendaSaveInProgress = Math.max(0, (window._agendaSaveInProgress || 1) - 1);
+                if (!window._agendaSaveInProgress && window._agendaRealtimeRefreshPending) {
+                    window._agendaRealtimeRefreshPending = false;
+                    loadAgendaFromSupabase(true);
+                }
             }
         }
 
@@ -5724,11 +5834,17 @@ Si algún dato no es visible, déjalo como cadena vacía "". Si no hay renglones
                 btn.innerHTML = 'Guardando en la nube...';
             }
 
-            await saveAgendaToSupabase(ev.id);
-
-            if (btn) {
-                btn.disabled = false;
-                btn.innerHTML = '<i data-lucide="save" style="width:13px; height:13px;"></i> Guardar en Padrón';
+            try {
+                await saveAgendaToSupabase(ev.id);
+            } catch (saveErr) {
+                alert("No se confirmó el guardado en la nube. Los datos permanecen en esta sesión; vuelve a intentarlo.\n\n" + (saveErr.message || saveErr));
+                return;
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = '<i data-lucide="save" style="width:13px; height:13px;"></i> Guardar en Padrón';
+                    if (window.lucide) window.lucide.createIcons();
+                }
             }
 
             cerrarModalRevisionAsistentes();
