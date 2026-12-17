@@ -3063,6 +3063,14 @@
                 } catch (cacheErr) {
                     console.warn("No se pudo guardar el respaldo local pendiente:", cacheErr);
                 }
+                // Si la nube no confirmó, restaurar la última versión confirmada en pantalla.
+                // La versión local pendiente ya quedó respaldada para recuperación manual.
+                const confirmedSnapshot = window._agendaConfirmedSnapshot;
+                if (confirmedSnapshot && Object.keys(confirmedSnapshot).length) {
+                    allAgendaEvents = Object.values(confirmedSnapshot);
+                    cacheAgendaEvents(allAgendaEvents);
+                    applyFilters();
+                }
                 console.error("Error guardando en Supabase (sin confirmación de nube):", err);
                 throw err;
             } finally {
@@ -3545,7 +3553,12 @@
 
             if (!confirm("¿Estás seguro de eliminar esta actividad de la Agenda Territorial?")) return;
             allAgendaEvents = allAgendaEvents.filter(e => e.id !== id);
-            await saveAgendaToSupabase(null, id);
+            try {
+                await saveAgendaToSupabase(null, id);
+            } catch (saveErr) {
+                alert("No se pudo confirmar la eliminación en la nube. La actividad se restauró en pantalla.\n\n" + (saveErr.message || saveErr));
+                return;
+            }
             if (evToDelete) {
                 syncEventToGoogleCalendar(evToDelete, 'DELETE');
             }
@@ -3649,7 +3662,12 @@
                 }
                 ev.estatus = nuevoEstatus;
                 expandedAgendaEventos.add(id);
-                await saveAgendaToSupabase(ev.id);
+                try {
+                    await saveAgendaToSupabase(ev.id);
+                } catch (saveErr) {
+                    alert("No se confirmó el cambio de estatus en la nube. Se restauró la versión confirmada.\n\n" + (saveErr.message || saveErr));
+                    return;
+                }
                 syncEventToGoogleCalendar(ev, 'UPSERT');
                 applyFilters();
                 showSuccessNotification(`¡Estatus actualizado a ${nuevoEstatus}!\n📍 ${ev.tipo} - Sec. ${ev.seccion} (${ev.colonia || ev.municipio || ''})`);
@@ -3672,7 +3690,12 @@
                 }
                 ev.campana = nuevaCampana;
                 expandedAgendaEventos.add(id);
-                await saveAgendaToSupabase(ev.id);
+                try {
+                    await saveAgendaToSupabase(ev.id);
+                } catch (saveErr) {
+                    alert("No se confirmó el cambio de campaña en la nube. Se restauró la versión confirmada.\n\n" + (saveErr.message || saveErr));
+                    return;
+                }
                 applyFilters();
                 renderPadronAsistentes();
                 showSuccessNotification(`¡Campaña de la actividad actualizada a ${nuevaCampana}!`);
@@ -3915,7 +3938,12 @@
             }
 
             ev.evidencias = ev.evidencias.filter(item => String(item.id) !== String(evidenciaId));
-            await saveAgendaToSupabase(evId, null, evidenciaId);
+            try {
+                await saveAgendaToSupabase(evId, null, evidenciaId);
+            } catch (saveErr) {
+                alert("No se confirmó la eliminación del archivo en la agenda. Se restauró la versión confirmada.\n\n" + (saveErr.message || saveErr));
+                return;
+            }
             expandedAgendaEventos.add(evId);
             renderTableAgenda();
             showSuccessNotification('Foto/archivo eliminado.');
@@ -6021,7 +6049,12 @@ Si algún dato no es visible, déjalo como cadena vacía "". Si no hay renglones
             const asistenteEliminado = ev.asistentes[index];
             if (!asistenteEliminado) return;
             ev.asistentes.splice(index, 1);
-            await saveAgendaToSupabase(evId, null, null, asistenteEliminado.id);
+            try {
+                await saveAgendaToSupabase(evId, null, null, asistenteEliminado.id);
+            } catch (saveErr) {
+                alert("No se confirmó la eliminación del asistente en la nube. Se restauró la versión confirmada.\n\n" + (saveErr.message || saveErr));
+                return;
+            }
             renderPadronAsistentes();
             renderTableAgenda();
             showSuccessNotification("Asistente eliminado.");
