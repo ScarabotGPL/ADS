@@ -2523,10 +2523,9 @@
                 // ==========================================
         // MOTOR IA GOOGLE GEMINI VISION PARA INE
         // ==========================================
-        const DEFAULT_GEMINI_KEY = 'AQ.Ab8RN6KKksoYv52kar-gzQ3oZUHcIBwtLm4UH0RMuqa77EO1Yg';
-
+        // No incluir claves de proveedor dentro del HTML público.
         function getActiveGeminiKey() {
-            return localStorage.getItem('rac_gemini_api_key') || DEFAULT_GEMINI_KEY;
+            return localStorage.getItem('rac_gemini_api_key') || '';
         }
 
         function abrirConfigGemini() {
@@ -2544,11 +2543,11 @@
         function guardarGeminiApiKey() {
             const key = (document.getElementById('inputGeminiApiKey')?.value || '').trim();
             if (!key) {
-                localStorage.setItem('rac_gemini_api_key', DEFAULT_GEMINI_KEY);
-                alert("✅ Se restableció la clave oficial de IA Gemini Vision.");
+                localStorage.removeItem('rac_gemini_api_key');
+                alert("La clave de Gemini se eliminó de este navegador. Para usar OCR con IA, captura una clave propia.");
             } else {
                 localStorage.setItem('rac_gemini_api_key', key);
-                alert("✅ ¡IA Gemini Vision activada con éxito! Ahora tus escaneos de INE serán 100% precisos.");
+                alert("Clave de Gemini guardada en este navegador. La lectura de documentos debe verificarse antes de guardar.");
             }
             actualizarIndicadorGemini();
             cerrarConfigGemini();
@@ -2568,6 +2567,7 @@
 
         async function procesarConGeminiVision(base64Data, mimeType, apiKey) {
             const effectiveKey = apiKey || getActiveGeminiKey();
+            if (!effectiveKey) throw new Error('Configura tu propia clave de Gemini en el módulo de IA antes de usar el reconocimiento.');
             const promptText = `
 Eres un sistema experto en lectura y transcripción de identificaciones oficiales mexicanas (Credencial para Votar INE / IFE).
 Analiza con máxima atención la imagen adjunta de la credencial de elector y extrae todos los datos de forma exacta.
@@ -3539,6 +3539,10 @@ Si algún dato no es visible, déjalo como cadena vacía "".`;
                     } else {
                         serverGestionesSnapshot = [];
                         serverGestionesUpdatedAt = null;
+                        if (cacheGestionesPendientes && cacheBaseSnapshot) {
+                            allGestiones = fusionarCambiosLocales(cacheBaseSnapshot, cacheGestionesPendientes, []);
+                            recuperarCambiosPendientes = allGestiones.length > 0;
+                        }
                     }
                 }
 
